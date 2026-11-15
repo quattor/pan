@@ -35,6 +35,7 @@ import java.io.Serializable;
 import java.util.Collection;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Properties;
 import java.util.Set;
@@ -149,7 +150,6 @@ public class Compiler {
      * @param tplFiles    absolute file names of templates to process
      */
     public Compiler(CompilerOptions options, List<String> objectNames, Collection<File> tplFiles) {
-
         // Sanity check.
         assert (options != null);
 
@@ -248,12 +248,37 @@ public class Compiler {
     public synchronized CompilerResults process() {
 
         // Create the list to hold all of the exceptions.
-        Set<Throwable> exceptions = new TreeSet<Throwable>(new ThrowableComparator());
+        Set<Throwable> exceptions = new LinkedHashSet<Throwable>();
 
         long start = new Date().getTime();
 
         stats.setFileCount(files.size());
 
+        try {
+            processTasks();
+        } finally {
+            drainTasks(exceptions);
+
+            // Shutdown the executors; a missing permission may cause a thread leak.
+            try {
+                SecurityManager security = System.getSecurityManager();
+                if (security != null) {
+                    security.checkPermission(new RuntimePermission("modifyThread"));
+                }
+
+                for (TaskResult.ResultType t : TaskResult.ResultType.values()) {
+                    executors.get(t).shutdown();
+                }
+            } catch (SecurityException se) {
+                System.err.println("WARNING: missing modifyThread permission");
+            }
+        }
+
+        stats.setBuildTime(new Date().getTime() - start);
+        return new CompilerResults(stats, exceptions);
+    }
+
+    private void processTasks() {
         // Trigger the compilation of the templates via the template cache. If
         // no building is going on, then the compile() method is used which
         // doesn't actually save the templates. This reduces drastically the
@@ -271,9 +296,9 @@ public class Compiler {
                 ccache.compile(f.getAbsolutePath());
             }
         }
+    }
 
-        // Now continually loop through the result queue until we have all
-        // of the results.
+    private void drainTasks(Set<Throwable> exceptions) {
         while (remainingTasks.get() > 0) {
             try {
                 Future<? extends TaskResult> future = resultsQueue.take();
@@ -287,34 +312,6 @@ public class Compiler {
             } catch (InterruptedException consumed) {
             }
         }
-
-        // Shutdown the executors. In certain environments (e.g. eclipse) the
-        // required "modifyThread" permission may not have been granted. Not
-        // having this permission may cause a thread leak.
-        try {
-            SecurityManager security = System.getSecurityManager();
-            if (security != null) {
-                security.checkPermission(new RuntimePermission("modifyThread"));
-            }
-
-            // We've got the correct permission, so tell all of the executors to
-            // shutdown.
-            for (TaskResult.ResultType t : TaskResult.ResultType.values()) {
-                executors.get(t).shutdown();
-            }
-
-        } catch (SecurityException se) {
-
-            // Emit a warning about the missing permission.
-            System.err.println("WARNING: missing modifyThread permission");
-
-        }
-
-        // Finalize the statistics.
-        long end = new Date().getTime();
-        stats.setBuildTime(end - start);
-
-        return new CompilerResults(stats, exceptions);
     }
 
     /**

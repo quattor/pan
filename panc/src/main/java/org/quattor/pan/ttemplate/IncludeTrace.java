@@ -42,12 +42,14 @@ public final class IncludeTrace {
     private final int[] sites;
     private final int[] parents;
     private final byte[] statuses;
+    private final long[] executionOrders;
 
     private IncludeTrace(Builder builder) {
         metadata = Collections.unmodifiableList(new ArrayList<Metadata>(builder.metadata));
         sites = Arrays.copyOf(builder.sites, builder.size);
         parents = Arrays.copyOf(builder.parents, builder.size);
         statuses = Arrays.copyOf(builder.statuses, builder.size);
+        executionOrders = Arrays.copyOf(builder.executionOrders, builder.size);
     }
 
     /** Returns the number of execution occurrences. */
@@ -75,6 +77,11 @@ public final class IncludeTrace {
         return STATUSES[statuses[occurrence]];
     }
 
+    /** Returns the profile-local execution order of an occurrence entry. */
+    public long getExecutionOrder(int occurrence) {
+        return executionOrders[occurrence];
+    }
+
     /** Mutable storage owned solely by the build context. */
     public static final class Builder {
         private final List<Metadata> metadata = new ArrayList<Metadata>();
@@ -82,12 +89,19 @@ public final class IncludeTrace {
         private int[] sites = new int[16];
         private int[] parents = new int[16];
         private byte[] statuses = new byte[16];
+        private long[] executionOrders = new long[16];
+        private long executionOrder;
         private int size;
         private int parent = -1;
 
         /** Returns the active parent for restoration after execution. */
         public int getParent() {
             return parent;
+        }
+
+        /** Advances the shared profile-local include and variable activity order. */
+        long nextExecutionOrder() {
+            return ++executionOrder;
         }
 
         /** Appends an occurrence and makes it the active parent. */
@@ -103,10 +117,12 @@ public final class IncludeTrace {
                 sites = Arrays.copyOf(sites, size * 2);
                 parents = Arrays.copyOf(parents, size * 2);
                 statuses = Arrays.copyOf(statuses, size * 2);
+                executionOrders = Arrays.copyOf(executionOrders, size * 2);
             }
             sites[size] = index;
             parents[size] = parent;
             statuses[size] = (byte) status.ordinal();
+            executionOrders[size] = nextExecutionOrder();
             parent = size++;
             return parent;
         }

@@ -81,7 +81,14 @@
     .tree-name { overflow-wrap: anywhere; }
     .tree-meta { color: var(--muted); font-size: .72rem; }
     .badge { display: inline-block; border: 1px solid #a9c9c5; border-radius: 3px; background: #eff8f7; color: #155b57; padding: 0 5px; font: 650 .67rem/1.55 "IBM Plex Sans", "Segoe UI", sans-serif; }
-    .badge.skipped { border-color: #e5c78d; background: #fff6e7; color: #74440f; }
+    .badge.action-read { background: #e4f4ed; border-color: #a5cdbb; color: #174c38; }
+    .badge.action-assign { background: #e6f1db; border-color: #b7cda3; color: #344d20; }
+    .badge.action-overwrite { background: #e2efed; border-color: #a3c8c3; color: #15514d; }
+    .badge.action-skip_default { background: #fff2df; border-color: #e5c78d; color: #74440f; }
+    .badge.status-executed { background: #e3f1f6; border-color: #a9cbd8; color: #174b60; }
+    .badge.status-create { background: #ececf8; border-color: #bfbfe0; color: #39396d; }
+    .badge.status-skipped_unique { background: #fff2df; border-color: #e5c78d; color: #74440f; }
+    .badge.status-skipped_declaration { background: #fcebe2; border-color: #dfbbaa; color: #743e28; }
     .empty { padding: 22px 14px; color: var(--muted); line-height: 1.5; }
     .details { padding: 14px; }
     .details h3 { margin: 18px 0 8px; font-size: .82rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
@@ -94,6 +101,7 @@
     .inventory-list { max-height: 200px; overflow: auto; margin: 0; padding: 0; list-style: none; }
     .inventory-list li { overflow-wrap: anywhere; padding: 5px 0; border-bottom: 1px solid #edf0f2; font-family: "IBM Plex Mono", "Cascadia Code", Consolas, monospace; font-size: .8rem; }
     .hint { color: var(--muted); font-size: .82rem; line-height: 1.5; }
+    #details dd { white-space: pre-wrap; }
     .noscript { margin-top: 16px; border: 1px solid #dfb277; background: var(--warning-soft); padding: 12px; }
     @media (max-width: 820px) {
       header { align-items: start; flex-direction: column; }
@@ -140,8 +148,8 @@
         </div>
       </div>
       <div class="control search">
-        <label for="search-input">Find template, path, or location</label>
-        <input id="search-input" type="search" placeholder="Type to filter occurrences" disabled>
+        <label for="search-input">Find a template, variable, or captured value</label>
+        <input id="search-input" type="search" placeholder="Search activity" disabled>
       </div>
       <button id="previous-match" type="button" disabled aria-label="Previous search match">Previous</button>
       <button id="next-match" type="button" disabled aria-label="Next search match">Next</button>
@@ -151,18 +159,18 @@
     <section class="workspace" aria-label="Trace contents">
       <section class="panel" aria-labelledby="occurrences-heading">
         <div class="panel-head">
-          <div><h2 id="occurrences-heading">Include occurrences</h2><div id="occurrence-summary" class="hint">Ordered per-profile execution trace</div></div>
-           <div class="panel-tools"><button id="expand-all" type="button" disabled>Expand all</button><button id="collapse-all" type="button" disabled>Collapse all</button></div>
+          <div><h2 id="occurrences-heading">Activity</h2><div id="occurrence-summary" class="hint">Per-profile execution order</div></div>
         </div>
-        <div id="tree" class="tree-scroll" role="tree" aria-label="Include occurrence tree" aria-multiselectable="false">
-          <div class="empty">Load a depx JSON trace to see its include order. Repeated and skipped includes remain visible as separate occurrences.</div>
+        <div id="variable-capture-status" class="status">Open a trace to view global variables.</div>
+        <div id="tree" class="tree-scroll" role="listbox" aria-label="Activity" aria-multiselectable="false">
+          <div class="empty">Load a depx JSON trace to see activity. Repeated and skipped includes remain visible as separate occurrences.</div>
         </div>
-        <nav id="tree-pager" class="pager" aria-label="Occurrence tree pages" hidden>
+        <nav id="tree-pager" class="pager" aria-label="Activity pages" hidden>
           <button id="tree-previous-page" type="button">Previous rows</button><span id="tree-page-label" class="counter" aria-live="polite"></span><button id="tree-next-page" type="button">Next rows</button>
         </nav>
       </section>
       <section class="panel" aria-labelledby="details-heading">
-        <div class="panel-head"><h2 id="details-heading">Selected occurrence</h2></div>
+        <div class="panel-head"><h2 id="details-heading">Selected activity</h2></div>
         <div id="details" class="details"><p class="hint">Select an occurrence to see its resolved source, target, status, and source location.</p></div>
       </section>
     </section>
@@ -233,24 +241,73 @@
       const start = Math.min(currentPage * pageSize, Math.max(0, items.length - 1));
       return { items: items.slice(start, start + pageSize), page: currentPage, pageCount, start };
     }
+    function traceCaptureState(profile) {
+      const trace = profile?.globalTrace;
+      if (!trace) return "unavailable";
+      if (!trace.selected) return "filtered";
+      if (!trace.complete) return "incomplete";
+      return trace.events.length ? "captured" : "empty";
+    }
+    function filterVariables(profile, query) {
+      const counts = new Map();
+      for (const event of profile?.globalTrace?.selected ? profile.globalTrace.events : []) {
+        if (!counts.has(event.variable)) counts.set(event.variable, { name: event.variable, read: 0, set: 0, skip: 0 });
+        const count = counts.get(event.variable);
+        count[event.action === "read" ? "read" : event.action === "skip_default" ? "skip" : "set"]++;
+      }
+      const needle = query.toLocaleLowerCase();
+      return Array.from(counts.values()).filter(item => item.name.toLocaleLowerCase().includes(needle)).sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+    }
+    function variableEventPage(profile, variable, page, pageSize) {
+      return pageItems(variable === null || variable === undefined ? [] : (profile?.globalTrace?.events || []).filter(event => event.variable === variable), page, pageSize);
+    }
     function traceDisplayName(filename) { return filename.replace(/\.depx(?:\.gz)?$/i, ""); }
     function statusLabel(status) { return status.replaceAll("_", " "); }
     function searchableText(occurrence) {
       const { site } = occurrence;
       return [site.caller, site.target, site.callerPath, site.targetPath, occurrence.location, occurrence.status, statusLabel(occurrence.status)].join(" ").toLocaleLowerCase();
     }
+    function buildActivity(profile) {
+      const entries = profile.occurrences.map(occurrence => ({ kind: "occurrence", occurrence, executionOrder: occurrence.executionOrder }));
+      if (profile.executionOrderVersion === 1) {
+        for (const event of profile.globalTrace?.events || []) entries.push({ kind: "variable", event, executionOrder: event.execution_order });
+        entries.sort((a, b) => a.executionOrder - b.executionOrder);
+      }
+      return entries;
+    }
+    function filterActivity(activity, query) {
+      const needle = query.trim().toLocaleLowerCase();
+      if (!needle) return activity;
+      return activity.filter(row => {
+        if (row.kind === "occurrence") return searchableText(row.occurrence).includes(needle);
+        const event = row.event;
+        const values = [event.variable];
+        const stack = [event.value, event.old, event.new, event.existing, ...(event.access_path || [])].filter(Boolean);
+        while (stack.length) {
+          const item = stack.pop();
+          if (item.class) values.push(item.class);
+          if (Array.isArray(item.value)) {
+            for (const child of item.value) {
+              if (item.type === "dict") stack.push(child.key, child.value);
+              else stack.push(child);
+            }
+          } else if (Object.hasOwn(item, "value")) values.push(String(item.value));
+        }
+        return values.some(value => value.toLocaleLowerCase().includes(needle));
+      });
+    }
     if (typeof document === "undefined") {
-        globalThis.DepxViewerParser = { parseDepx, resolvePath, readFile, readResponseFile, validateTraceCatalog, traceDisplayName, filterTraces, filterProfiles, pageItems, initializeTraceCatalog, loadRemoteTrace, loadLocalTrace, buildVisibleModel, matchAt, moveRowSelection, dependencyPage, statusLabel, searchableText };
+        globalThis.DepxViewerParser = { parseDepx, resolvePath, readFile, readResponseFile, validateTraceCatalog, traceDisplayName, filterTraces, filterProfiles, pageItems, initializeTraceCatalog, loadRemoteTrace, loadLocalTrace, buildVisibleModel, buildActivity, filterActivity, matchAt, moveRowSelection, dependencyPage, statusLabel, searchableText, filterVariables, variableEventPage, traceCaptureState };
       return;
     }
-      const state = { document: null, profile: null, allVisible: [], visible: [], matches: [], matchIndex: -1, selected: null, expanded: new Set(), collapsedSearchBranches: new Set(), rowByIndex: new Map(), treePage: 0, dependencyPage: 0, searchQuery: null, traces: [], filteredProfiles: [], pickerPage: 0, pickerEntries: [], currentTrace: null, currentLocalFilename: null, traceGeneration: 0, pendingProfileName: null, loadingRemoteTrace: false };
+      const state = { document: null, profile: null, allVisible: [], visible: [], matches: [], matchIndex: -1, selected: null, rowByIndex: new Map(), treePage: 0, dependencyPage: 0, searchQuery: null, traces: [], filteredProfiles: [], pickerPage: 0, pickerEntries: [], currentTrace: null, currentLocalFilename: null, traceGeneration: 0, pendingProfileName: null, loadingRemoteTrace: false };
       const ui = {
         input: document.getElementById("file-input"), open: document.getElementById("open-file"), status: document.getElementById("status"),
        profileControl: document.getElementById("profile-control"), profileCurrent: document.getElementById("profile-current"), profileToggle: document.getElementById("profile-picker-toggle"), profilePopup: document.getElementById("profile-picker-popup"), profileFilter: document.getElementById("profile-filter"), profileOptions: document.getElementById("profile-options"), profileStatus: document.getElementById("profile-picker-status"), profilePrevious: document.getElementById("profile-previous-page"), profileNext: document.getElementById("profile-next-page"), profilePageLabel: document.getElementById("profile-page-label"),
       search: document.getElementById("search-input"), prev: document.getElementById("previous-match"), next: document.getElementById("next-match"),
       tree: document.getElementById("tree"), summary: document.getElementById("occurrence-summary"), details: document.getElementById("details"),
-      expand: document.getElementById("expand-all"), collapse: document.getElementById("collapse-all"),
-      treePager: document.getElementById("tree-pager"), treePrevious: document.getElementById("tree-previous-page"), treeNext: document.getElementById("tree-next-page"), treePageLabel: document.getElementById("tree-page-label")
+       treePager: document.getElementById("tree-pager"), treePrevious: document.getElementById("tree-previous-page"), treeNext: document.getElementById("tree-next-page"), treePageLabel: document.getElementById("tree-page-label"),
+        variableCapture: document.getElementById("variable-capture-status")
     };
 
     function setStatus(message, isError = false) {
@@ -261,10 +318,10 @@
 
     function showLoadError(message) {
       state.document = null; state.profile = null; state.selected = null;
-      ui.search.disabled = true; ui.expand.disabled = true; ui.collapse.disabled = true; ui.profileControl.hidden = true;
+       ui.search.disabled = true; ui.profileControl.hidden = true;
       ui.tree.replaceChildren(makeElement("div", "empty", message));
       ui.details.replaceChildren(makeElement("p", "hint", "Correct the file or choose another depx trace to continue."));
-      updateSearchControls(); setStatus(message, true);
+       renderVariables(); updateSearchControls(); setStatus(message, true);
     }
 
     function parseDepx(text) {
@@ -327,6 +384,71 @@
         if (fileUri.protocol !== "file:" || !fileUri.pathname.startsWith("/") || !/^file:(?:\/\/|\/)/i.test(location.uri) || /%(?![0-9a-f]{2})/i.test(location.uri)) throw new Error(`${label} URI must be an absolute file URI.`);
         return { name: value.name, type: value.type, location: { uri: fileUri.href } };
       };
+      const validateValue = (root) => {
+        const stack = [{ value: root, depth: 0 }]; let nodes = 0;
+        while (stack.length) {
+          const { value, depth } = stack.pop();
+          if (++nodes > 4096 || depth > 32) throw new Error("Typed value depth or node limit exceeded.");
+          requireObject(value, "Typed value");
+          const type = value.type;
+          if (!["absent", "null", "undef", "string", "long", "double", "boolean", "list", "dict", "unsupported"].includes(type)) throw new Error("Unknown typed value.");
+          const truncated = Object.hasOwn(value, "truncated");
+          if (truncated) {
+            if (value.truncated !== true || !["string", "list", "dict"].includes(type) || !["string", "cycle", "depth", "nodes"].includes(value.reason) || (type === "string" ? value.reason !== "string" : value.reason === "string")) throw new Error("Invalid value truncation.");
+            requireIndex(value.size, "Value size");
+          } else if (Object.hasOwn(value, "reason") || Object.hasOwn(value, "size")) throw new Error("Invalid value truncation metadata.");
+          const hasValue = Object.hasOwn(value, "value");
+          if (type === "string") { if (typeof value.value !== "string") throw new Error("Invalid string value."); }
+          else if (type === "long") { if (typeof value.value !== "number" || !Number.isFinite(value.value) || !Number.isInteger(value.value) || value.value < -9223372036854775808 || value.value > 9223372036854775807) throw new Error("Invalid long value."); }
+          else if (type === "double") { if (!(typeof value.value === "number" && Number.isFinite(value.value)) && !["NaN", "Infinity", "-Infinity"].includes(value.value)) throw new Error("Invalid double value."); }
+          else if (type === "boolean") { if (typeof value.value !== "boolean") throw new Error("Invalid boolean value."); }
+          else if (type === "unsupported") { requireString(value.class, "Unsupported class"); if (hasValue) throw new Error("Unexpected value."); }
+          else if (type === "list" || type === "dict") {
+            if (!hasValue && !(truncated && ["cycle", "depth"].includes(value.reason))) throw new Error("Missing collection value.");
+            if (hasValue) {
+              if (!Array.isArray(value.value) || (truncated && ["cycle", "depth"].includes(value.reason))) throw new Error("Invalid collection value.");
+              for (const item of value.value) {
+                if (type === "dict") { requireObject(item, "Dictionary item"); if (item.key?.type !== "string") throw new Error("Invalid dictionary key."); stack.push({ value: item.key, depth: depth + 1 }, { value: item.value, depth: depth + 1 }); }
+                else stack.push({ value: item, depth: depth + 1 });
+              }
+            }
+          } else if (hasValue) throw new Error("Unexpected sentinel value.");
+        }
+      };
+      const validateGlobalTrace = (trace, profileName, occurrences) => {
+        requireObject(trace, "Global trace");
+        if (trace.version !== 1) throw new Error("Unsupported global trace version.");
+        requireString(trace.object_glob, "Object glob"); requireString(trace.variable_glob, "Variable glob");
+        if (typeof trace.selected !== "boolean" || typeof trace.complete !== "boolean") throw new Error("Invalid global trace state.");
+        requireObject(trace.limits, "Global trace limits");
+        if (trace.limits.max_events !== 10000 || trace.limits.max_bytes !== 8388608) throw new Error("Invalid global trace limits.");
+        requireIndex(trace.dropped_events, "Dropped events");
+        if (!Array.isArray(trace.events) || trace.events.length > trace.limits.max_events) throw new Error("Invalid global trace events.");
+        if (trace.complete !== (trace.dropped_events === 0) || (!trace.selected && (!trace.complete || trace.events.length))) throw new Error("Contradictory global trace state.");
+        let previous = 0;
+        for (const event of trace.events) {
+          requireObject(event, "Global trace event");
+          if (event.format !== "pan-global-trace" || event.version !== 1 || event.object !== profileName) throw new Error("Global trace event envelope mismatch.");
+          requireIndex(event.sequence, "Event sequence"); if (event.sequence <= previous) throw new Error("Event sequences must increase."); previous = event.sequence;
+          requireString(event.variable, "Event variable");
+          for (const key of ["object_file", "template", "template_file"]) if (event[key] !== null) requireString(event[key], `Event ${key}`, false);
+          validateLocation(event.location, "Event location");
+          if (event.occurrence !== null) { requireIndex(event.occurrence, "Event occurrence"); if (!occurrences[event.occurrence] || occurrences[event.occurrence].status.startsWith("skipped")) throw new Error("Invalid event occurrence."); }
+          if (!["read", "assign", "overwrite", "skip_default"].includes(event.action)) throw new Error("Invalid event action.");
+          if (event.action === "read") {
+            validateValue(event.value);
+            if (Object.hasOwn(event, "access_path")) {
+              if (!Array.isArray(event.access_path) || !event.access_path.length || event.access_path.length > 4096) throw new Error("Invalid access path.");
+              for (const part of event.access_path) { validateValue(part); if (!['string', 'long'].includes(part.type) || (part.type === "long" && !Number.isSafeInteger(part.value))) throw new Error("Invalid access path component."); }
+            }
+          } else {
+            if (typeof event.conditional !== "boolean" || typeof event.final !== "boolean") throw new Error("Invalid assignment flags.");
+            if (event.action === "skip_default") validateValue(event.existing);
+            else { validateValue(event.old); validateValue(event.new); }
+          }
+        }
+        return trace;
+      };
       const profiles = new Map();
       for (const [profileIndex, rawProfile] of input.profiles.entries()) {
         requireObject(rawProfile, `Profile ${profileIndex}`);
@@ -377,13 +499,35 @@
           if (rawOccurrence.parent !== null && ["skipped_unique", "skipped_declaration"].includes(occurrences[rawOccurrence.parent].status)) throw new Error(`Occurrence ${index} cannot be a child of a skipped occurrence.`);
           const parent = rawOccurrence.parent;
           const depth = parent === null ? 0 : occurrences[parent].depth + 1;
-          const occurrence = { index, siteIndex: rawOccurrence.site, site: sites.get(rawOccurrence.site), parent, depth, kind: status === "create" ? "create" : "include", status, location: sites.get(rawOccurrence.site).location, children: [] };
+          const occurrence = { index, executionOrder: rawOccurrence.execution_order, siteIndex: rawOccurrence.site, site: sites.get(rawOccurrence.site), parent, depth, kind: status === "create" ? "create" : "include", status, location: sites.get(rawOccurrence.site).location, children: [] };
           if (parent !== null) occurrences[parent].children.push(index);
           occurrences.push(occurrence);
           activePositions.set(index, activeAncestors.length);
           activeAncestors.push(index);
         }
-        profiles.set(rawProfile.name, { name: rawProfile.name, sites, occurrences });
+        const globalTrace = Object.hasOwn(rawProfile, "global_trace") ? validateGlobalTrace(rawProfile.global_trace, rawProfile.name, occurrences) : null;
+        const executionOrderVersion = rawProfile.execution_order_version;
+        if (executionOrderVersion !== undefined && executionOrderVersion !== 1) throw new Error("Unsupported execution order version.");
+        if (executionOrderVersion === 1) {
+          const orders = new Set();
+          const validateOrder = order => {
+            if (!Number.isSafeInteger(order) || order < 1 || orders.has(order)) throw new Error("Invalid or duplicate execution order.");
+            orders.add(order);
+          };
+          let previous = 0;
+          for (const occurrence of occurrences) {
+            validateOrder(occurrence.executionOrder);
+            if (occurrence.executionOrder <= previous) throw new Error("Occurrence execution order must increase.");
+            previous = occurrence.executionOrder;
+          }
+          previous = 0;
+          for (const event of globalTrace?.events || []) {
+            validateOrder(event.execution_order);
+            if (event.execution_order <= previous || (event.occurrence !== null && event.execution_order <= occurrences[event.occurrence].executionOrder)) throw new Error("Invalid event execution order.");
+            previous = event.execution_order;
+          }
+        }
+        profiles.set(rawProfile.name, { name: rawProfile.name, sites, occurrences, globalTrace, executionOrderVersion });
       }
       if (!profiles.size) throw new Error("This depx JSON file contains no profiles.");
       const dependencies = input.dependencies.map((dependency, index) => {
@@ -561,28 +705,19 @@
     function buildVisibleList() {
       const profile = currentProfile();
       if (!profile) return;
-      const query = ui.search.value.trim().toLocaleLowerCase();
-      const nextSearchQuery = ui.search.value.trim() || null;
-      if (nextSearchQuery !== state.searchQuery) { state.treePage = 0; state.collapsedSearchBranches.clear(); }
-      state.searchQuery = nextSearchQuery;
-      const occurrences = profile.occurrences;
-      state.matches = [];
-      if (query) {
-        for (const occurrence of occurrences) {
-           if (searchableText(occurrence).includes(query)) {
-            state.matches.push(occurrence.index);
-          }
-        }
-      }
-      const filterSubtree = Boolean(nextSearchQuery);
-      const model = buildVisibleModel(occurrences, new Set(state.matches), state.expanded, filterSubtree, state.treePage, PAGE_SIZE, state.collapsedSearchBranches);
-      state.expanded = model.expanded;
-      state.allVisible = model.allVisible;
-      state.visible = model.visible;
-      state.treePage = model.page;
-      state.visibleTotal = model.allVisible.length;
-      state.visibleStart = model.start;
-      state.matchIndex = state.matches.length ? Math.max(0, state.matches.indexOf(state.selected)) : -1;
+      const query = ui.search.value.trim();
+      const searchChanged = query !== state.searchQuery;
+      if (searchChanged) state.treePage = 0;
+      state.searchQuery = query;
+      const activity = buildActivity(profile);
+      const filtered = filterActivity(activity, query);
+      const positions = new Map(activity.map((row, index) => [row, index]));
+      state.allVisible = filtered.map(row => ({ index: positions.get(row), row, matching: Boolean(query) }));
+      if (searchChanged && !state.allVisible.some(row => row.index === state.selected)) state.selected = state.allVisible[0]?.index ?? null;
+      if (searchChanged && state.selected !== null) state.treePage = Math.floor(state.allVisible.findIndex(row => row.index === state.selected) / PAGE_SIZE);
+      state.matches = query ? state.allVisible.map(item => item.index) : [];
+      const page = pageItems(state.allVisible, state.treePage, PAGE_SIZE);
+      state.treePage = page.page; state.visible = page.items; state.visibleTotal = filtered.length; state.visibleStart = page.start;
       updateSearchControls();
     }
 
@@ -594,70 +729,54 @@
       ui.next.setAttribute("aria-label", count ? `Next search match, ${count} total` : "Next search match");
     }
 
+    function contextText(profile, index) {
+      const parts = [];
+      while (index !== null) {
+        const occurrence = profile.occurrences[index];
+        parts.push(`${occurrence.site.target || "(unnamed template)"} #${index}`);
+        index = occurrence.parent;
+      }
+      return parts.length ? `Profile root › ${parts.reverse().join(" › ")}` : "Profile root";
+    }
     function renderTree() {
       const profile = currentProfile();
       ui.tree.replaceChildren(); state.rowByIndex.clear();
       if (!profile) return;
-      if (profile.occurrences.length === 0) {
-        ui.tree.append(makeElement("div", "empty", "This profile has no include occurrences."));
-      } else if (!state.visible.length) {
-        ui.tree.append(makeElement("div", "empty", "No occurrences match this search."));
-      }
+      if (!state.visible.length) ui.tree.append(makeElement("div", "empty", state.searchQuery ? "No activity matches this search." : "This profile has no recorded activity."));
       const fragment = document.createDocumentFragment();
       for (const visible of state.visible) {
-         const occurrence = profile.occurrences[visible.index]; const site = occurrence.site;
-        const row = makeElement("div", `tree-row${state.selected === occurrence.index ? " selected" : ""}${visible.matching ? " match" : ""}`);
-        row.setAttribute("role", "treeitem"); row.setAttribute("aria-level", String(occurrence.depth + 1));
-        if (occurrence.children.length) row.setAttribute("aria-expanded", String(state.expanded.has(occurrence.index)));
-        row.setAttribute("aria-selected", state.selected === occurrence.index ? "true" : "false"); row.dataset.index = String(occurrence.index);
-        if (occurrence.children.length) {
-          const expanded = state.expanded.has(occurrence.index);
-          const toggle = makeElement("button", "tree-toggle", expanded ? "▾" : "▸");
-            toggle.type = "button"; toggle.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${site.target || "unnamed template"}`);
-            toggle.setAttribute("aria-expanded", String(expanded));
-            toggle.addEventListener("click", (event) => { event.stopPropagation(); if (state.expanded.has(occurrence.index)) { state.expanded.delete(occurrence.index); if (state.searchQuery) state.collapsedSearchBranches.add(occurrence.index); } else { state.expanded.add(occurrence.index); state.collapsedSearchBranches.delete(occurrence.index); } render(); });
-          row.append(makeElement("span", "tree-indent")); row.lastChild.style.width = `${Math.min(occurrence.depth, 32) * 14}px`; row.append(toggle);
-        } else {
-          row.append(makeElement("span", "tree-indent")); row.lastChild.style.width = `${Math.min(occurrence.depth, 32) * 14}px`; row.append(makeElement("span", "tree-spacer"));
-        }
+        const { row: activity, index } = visible;
+        const occurrence = activity.kind === "occurrence" ? activity.occurrence : null;
+        const event = activity.event;
+        const context = occurrence ? occurrence.parent : event.occurrence;
+        const depth = occurrence ? occurrence.depth : context === null ? 0 : profile.occurrences[context].depth + 1;
+        const row = makeElement("div", `tree-row${state.selected === index ? " selected" : ""}${visible.matching ? " match" : ""}`);
+        row.setAttribute("role", "option"); row.setAttribute("aria-selected", String(state.selected === index)); row.dataset.index = String(index);
+        const indent = makeElement("span", "tree-indent"); indent.style.width = `${Math.min(depth, 32) * 14}px`; row.append(indent);
         const main = makeElement("span", "tree-main");
-        main.append(makeElement("span", "tree-name", site.target || "(unnamed template)"));
-         main.append(makeElement("span", `badge${occurrence.status.startsWith("skipped") ? " skipped" : ""}`, `${occurrence.kind} · ${statusLabel(occurrence.status)}`));
-         if (site.location) main.append(makeElement("span", "tree-meta", site.location));
-        row.append(main);
-        row.addEventListener("click", () => { state.selected = occurrence.index; render(); });
-        row.addEventListener("keydown", onTreeKeydown);
-        row.tabIndex = state.selected === occurrence.index || (state.selected === null && occurrence.index === 0) ? 0 : -1;
-        row.id = `occurrence-${occurrence.index}`;
-        state.rowByIndex.set(occurrence.index, row); fragment.append(row);
+        main.append(makeElement("span", "tree-name", occurrence ? occurrence.site.target || "(unnamed template)" : event.variable));
+        main.append(makeElement("span", `badge ${occurrence ? `status-${occurrence.status}` : `action-${event.action}`}`, occurrence ? `${occurrence.kind} · ${statusLabel(occurrence.status)} · #${occurrence.index}` : VARIABLE_ACTIONS[event.action]));
+        main.append(makeElement("span", "tree-meta", `${activity.executionOrder === undefined ? "" : `#${activity.executionOrder} · `}${contextText(profile, context)}`));
+        row.append(main); row.addEventListener("click", () => { state.selected = index; render(); }); row.addEventListener("keydown", onTreeKeydown);
+        row.tabIndex = state.selected === index || (!state.visible.some(item => item.index === state.selected) && visible === state.visible[0]) ? 0 : -1;
+        state.rowByIndex.set(index, row); fragment.append(row);
       }
       ui.tree.append(fragment);
       const pageCount = Math.max(1, Math.ceil(state.visibleTotal / PAGE_SIZE));
-      ui.treePager.hidden = pageCount < 2;
-      ui.treePrevious.disabled = state.treePage === 0;
-      ui.treeNext.disabled = state.treePage + 1 >= pageCount;
-      ui.treePageLabel.textContent = `Rows ${state.visibleStart + 1}–${state.visibleStart + state.visible.length} of ${state.visibleTotal.toLocaleString()} · page ${state.treePage + 1} of ${pageCount}`;
-       ui.expand.disabled = !profile.occurrences.length;
-       ui.collapse.disabled = !profile.occurrences.length;
-       ui.expand.textContent = "Expand all";
-       ui.collapse.textContent = "Collapse all";
-      ui.summary.textContent = `${profile.occurrences.length.toLocaleString()} ordered occurrence${profile.occurrences.length === 1 ? "" : "s"} · ${profile.sites.size.toLocaleString()} include site${profile.sites.size === 1 ? "" : "s"}`;
+      ui.treePager.hidden = pageCount < 2; ui.treePrevious.disabled = state.treePage === 0; ui.treeNext.disabled = state.treePage + 1 >= pageCount;
+      ui.treePageLabel.textContent = state.visibleTotal ? `Rows ${state.visibleStart + 1}–${state.visibleStart + state.visible.length} of ${state.visibleTotal.toLocaleString()} · page ${state.treePage + 1} of ${pageCount}` : "No results";
+      ui.summary.textContent = `${state.visibleTotal.toLocaleString()} activity entries${profile.executionOrderVersion === 1 ? " · execution order" : " · include order only"}`;
       renderDetails();
     }
-
     function onTreeKeydown(event) {
-      const index = Number(event.currentTarget.dataset.index); const profile = currentProfile();
-      let nextIndex = null;
+      const index = Number(event.currentTarget.dataset.index);
       if (["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) {
         const navigation = moveRowSelection(state.allVisible, index, state.treePage, PAGE_SIZE, event.key);
-        state.treePage = navigation.page; nextIndex = navigation.index;
+        state.treePage = navigation.page; state.selected = navigation.index; render(); state.rowByIndex.get(state.selected)?.focus(); event.preventDefault();
+      } else if (event.key === "Enter" || event.key === " ") {
+        state.selected = index; render(); state.rowByIndex.get(index)?.focus(); event.preventDefault();
       }
-       else if (event.key === "ArrowRight" && profile.occurrences[index].children.length) { state.expanded.add(index); state.collapsedSearchBranches.delete(index); render(); state.rowByIndex.get(index)?.focus(); event.preventDefault(); return; }
-       else if (event.key === "ArrowLeft" && state.expanded.has(index)) { state.expanded.delete(index); if (state.searchQuery) state.collapsedSearchBranches.add(index); render(); state.rowByIndex.get(index)?.focus(); event.preventDefault(); return; }
-      else if (event.key === "Enter" || event.key === " ") { state.selected = index; render(); state.rowByIndex.get(index)?.focus(); event.preventDefault(); return; }
-      if (nextIndex !== null && nextIndex !== undefined) { state.selected = nextIndex; render(); state.rowByIndex.get(nextIndex)?.focus(); event.preventDefault(); }
     }
-
     function addDefinition(list, label, value) {
       list.append(makeElement("dt", "", label));
       const definition = makeElement("dd", "", value === null || value === undefined || value === "" ? "—" : value);
@@ -667,22 +786,49 @@
     function renderDetails() {
       const profile = currentProfile(); const details = ui.details;
       details.replaceChildren();
-      if (!profile || state.selected === null || !profile.occurrences[state.selected]) {
-        details.append(makeElement("p", "hint", "Select an occurrence to see its resolved source, target, status, and source location."));
+      const activity = profile && state.selected !== null ? buildActivity(profile)[state.selected] : null;
+      if (!activity) {
+        details.append(makeElement("p", "hint", "Select an activity entry to see its details."));
+      } else if (activity.kind === "variable") {
+        const event = activity.event; const dl = makeElement("dl");
+        details.append(makeElement("h3", "", "Variable activity"));
+        addDefinition(dl, "Variable", event.variable); addDefinition(dl, "Action", VARIABLE_ACTIONS[event.action]);
+        addDefinition(dl, "Execution order", String(event.execution_order)); addDefinition(dl, "Variable sequence", String(event.sequence));
+        addDefinition(dl, "Source template", event.template); addDefinition(dl, "Source file", event.template_file);
+        addDefinition(dl, "Source location", event.location && `${event.location.begin_line}:${event.location.begin_column}-${event.location.end_line}:${event.location.end_column}`);
+        addDefinition(dl, "Execution context", contextText(profile, event.occurrence));
+        for (const field of ["conditional", "final", "value", "old", "new", "existing", "access_path"]) {
+          if (!Object.hasOwn(event, field)) continue;
+          const value = field === "access_path" ? event[field].map((part, i) => `[${i}] ${typedValueText(part)}`).join("\n") : typeof event[field] === "boolean" ? String(event[field]) : typedValueText(event[field]);
+          addDefinition(dl, field, value);
+        }
+        details.append(dl);
+        if (event.occurrence !== null) {
+          const showOccurrence = makeElement("button", "", "Show execution occurrence");
+          showOccurrence.type = "button"; showOccurrence.id = "variable-show-occurrence";
+          showOccurrence.addEventListener("click", () => {
+            const index = buildActivity(profile).findIndex(row => row.kind === "occurrence" && row.occurrence.index === event.occurrence);
+            const hadSearch = Boolean(ui.search.value.trim());
+            ui.search.value = ""; state.searchQuery = ""; state.selected = index; state.treePage = Math.floor(index / PAGE_SIZE);
+            render(); state.rowByIndex.get(index)?.focus();
+            setStatus(hadSearch ? "Search cleared; showing the execution occurrence." : "Showing the execution occurrence.");
+          });
+          details.append(showOccurrence);
+        }
       } else {
-        const occurrence = profile.occurrences[state.selected]; const site = occurrence.site;
+        const occurrence = activity.occurrence; const site = occurrence.site;
         details.append(makeElement("h3", "", `Occurrence ${occurrence.index}`));
         const dl = makeElement("dl");
         addDefinition(dl, "Profile", profile.name); addDefinition(dl, "Action", occurrence.kind); addDefinition(dl, "Status", occurrence.status);
           addDefinition(dl, "Caller", site.caller); addDefinition(dl, "Caller source", site.callerPath);
           addDefinition(dl, "Target", site.target); addDefinition(dl, "Target source", site.targetPath);
         addDefinition(dl, "Source location", occurrence.location || site.location);
-        addDefinition(dl, "Parent occurrence", occurrence.parent === null ? "Root" : String(occurrence.parent));
+        addDefinition(dl, "Execution order", occurrence.executionOrder); addDefinition(dl, "Execution context", contextText(profile, occurrence.parent));
         details.append(dl);
       }
       const inventory = makeElement("section", "inventory");
       inventory.append(makeElement("h3", "", `Dependency inventory (${state.document.dependencies.length.toLocaleString()})`));
-      const description = makeElement("p", "hint", "Files depended on while evaluating the build; this list is separate from the ordered include trace."); inventory.append(description);
+      const description = makeElement("p", "hint", "Files depended on while evaluating the build; this list is separate from activity."); inventory.append(description);
        if (state.document.dependencies.length) {
         const dependencyCount = state.document.dependencies.length;
           const page = dependencyPage(state.document.dependencies, state.dependencyPage, DEPENDENCY_PAGE_SIZE);
@@ -703,15 +849,39 @@
       details.append(inventory);
     }
 
-    function render() { buildVisibleList(); renderTree(); }
-
+    const VARIABLE_ACTIONS = { assign: "Assigned", overwrite: "Overwritten", read: "Read", skip_default: "Skipped default" };
+    function typedValueText(value) {
+      const lines = []; const stack = [{ value, label: "", depth: 0 }]; let nodes = 0;
+      while (stack.length && nodes < 2048) {
+        const entry = stack.pop(); const item = entry.value; nodes++;
+        let line = `${"  ".repeat(entry.depth)}${entry.label}${item.type}`;
+        if (Object.hasOwn(item, "class")) line += `: ${item.class}`;
+        else if (Object.hasOwn(item, "value") && !Array.isArray(item.value)) line += `: ${JSON.stringify(item.value)}`;
+        if (item.truncated) line += ` (truncated: ${item.reason}, size ${item.size})`;
+        lines.push(line);
+        if (Array.isArray(item.value)) {
+          for (let i = item.value.length - 1; i >= 0; i--) {
+            if (item.type === "dict") {
+              stack.push({ value: item.value[i].value, label: `[${i}] value: `, depth: entry.depth + 1 }, { value: item.value[i].key, label: `[${i}] key: `, depth: entry.depth + 1 });
+            } else stack.push({ value: item.value[i], label: `[${i}]: `, depth: entry.depth + 1 });
+          }
+        }
+      }
+      if (stack.length) lines.push("Value display limit reached");
+      return lines.join("\n");
+    }
+    function renderVariables() {
+      const profile = currentProfile(); const capture = profile?.globalTrace; const captureState = traceCaptureState(profile);
+      const messages = { unavailable: "Variable activity was not captured or is unavailable in this trace.", filtered: "This profile was excluded by the object filter.", empty: "No matching variable activity was recorded for this profile.", captured: "Showing recorded variable activity for this profile.", incomplete: `Capture incomplete: ${capture?.dropped_events} matching events were omitted.` };
+      ui.variableCapture.textContent = messages[captureState] + (capture ? ` Object filter: ${capture.object_glob}; variable filter: ${capture.variable_glob}; retained events: ${capture.events.length}; max events: ${capture.limits.max_events}; max bytes: ${capture.limits.max_bytes}; dropped events: ${capture.dropped_events}. Search covers captured snapshots only; values may be truncated.` : "") + (capture && profile.executionOrderVersion !== 1 ? " Shared execution order is unavailable; showing include entries only." : "");
+      ui.variableCapture.classList.toggle("error", captureState === "incomplete");
+    }
+    function render() { buildVisibleList(); renderTree(); renderVariables(); }
     function navigateMatch(direction) {
       if (!state.matches.length) return;
       const next = matchAt(state.matches, state.selected, direction);
       state.selected = state.matches[next];
       const profile = currentProfile();
-      let ancestor = profile.occurrences[state.selected].parent;
-      while (ancestor !== null) { state.collapsedSearchBranches.delete(ancestor); ancestor = profile.occurrences[ancestor].parent; }
       const visiblePosition = state.allVisible.findIndex((row) => row.index === state.selected);
       if (visiblePosition >= 0) state.treePage = Math.floor(visiblePosition / PAGE_SIZE);
       render();
@@ -721,11 +891,11 @@
     }
 
     function installParsedDocument(parsed, filename) {
-      state.document = parsed; state.profile = parsed.profiles.keys().next().value; state.selected = parsed.profiles.get(state.profile).occurrences.length ? 0 : null;
+       state.document = parsed; state.profile = parsed.profiles.keys().next().value; state.selected = buildActivity(parsed.profiles.get(state.profile)).length ? 0 : null; state.treePage = 0; state.dependencyPage = 0;
               ui.profileControl.hidden = false;
       ui.profileCurrent.textContent = state.profile;
-      ui.search.disabled = false; ui.expand.disabled = false; ui.collapse.disabled = false;
-      state.expanded = new Set(); ui.search.value = ""; render();
+       ui.search.disabled = false;
+      ui.search.value = ""; state.searchQuery = null; render();
        if (!state.loadingRemoteTrace) {
          state.currentTrace = null;
          state.currentLocalFilename = filename;
@@ -801,8 +971,8 @@
 
     function setCurrentProfile(name) {
       if (!state.document?.profiles.has(name)) return;
-      state.profile = name; state.selected = currentProfile().occurrences.length ? 0 : null;
-      state.expanded = new Set(); render(); setStatus(`Showing profile “${state.profile}”.`);
+       state.profile = name; state.selected = buildActivity(currentProfile()).length ? 0 : null; state.treePage = 0; state.dependencyPage = 0; ui.search.value = ""; state.searchQuery = null;
+      render(); setStatus(`Showing profile “${state.profile}”.`);
     }
 
     function choosePickerEntry(entry) {
@@ -883,16 +1053,14 @@
      });
      document.addEventListener("pointerdown", (event) => { if (!ui.profileControl.contains(event.target) && !ui.profilePopup.hidden) showProfilePicker(false); });
      document.addEventListener("keydown", (event) => { if (event.key === "Escape" && !ui.profilePopup.hidden) showProfilePicker(false); });
-    ui.search.addEventListener("input", () => { state.matchIndex = -1; render(); setStatus(state.matches.length ? `${state.matches.length} matching occurrence${state.matches.length === 1 ? "" : "s"}. Use Previous and Next to move through matches.` : "No matching occurrences."); });
+    ui.search.addEventListener("input", () => { state.matchIndex = -1; render(); setStatus(state.matches.length ? `${state.matches.length} matching activity entries. Use Previous and Next to move through matches.` : ui.search.value.trim() ? "No matching activity." : "Showing all activity."); });
     ui.search.addEventListener("keydown", (event) => { if (event.key === "Enter" && state.matches.length) { navigateMatch(event.shiftKey ? -1 : 1); event.preventDefault(); } });
     ui.prev.addEventListener("click", () => navigateMatch(-1)); ui.next.addEventListener("click", () => navigateMatch(1));
       ui.treePrevious.addEventListener("click", () => { if (state.treePage > 0) { state.treePage--; state.selected = state.allVisible[state.treePage * PAGE_SIZE + PAGE_SIZE - 1].index; render(); } });
       ui.treeNext.addEventListener("click", () => { if (state.treePage + 1 < Math.ceil(state.allVisible.length / PAGE_SIZE)) { state.treePage++; state.selected = state.allVisible[state.treePage * PAGE_SIZE].index; render(); } });
-       ui.expand.addEventListener("click", () => { const profile = currentProfile(); state.expanded = new Set(profile.occurrences.map((item) => item.index)); state.collapsedSearchBranches.clear(); render(); });
-       ui.collapse.addEventListener("click", () => { state.expanded.clear(); if (state.searchQuery) state.collapsedSearchBranches = new Set(currentProfile().occurrences.filter((item) => item.children.length).map((item) => item.index)); state.treePage = 0; render(); });
 
     // Export the parser for dependency-free node:test coverage in the offline test suite.
-       if (typeof globalThis !== "undefined") globalThis.DepxViewerParser = { parseDepx, resolvePath, readFile, readResponseFile, validateTraceCatalog, traceDisplayName, filterTraces, filterProfiles, pageItems, initializeTraceCatalog, wireTraceLauncherControls, loadRemoteTrace, loadLocalTrace, buildVisibleModel, matchAt, moveRowSelection, dependencyPage, statusLabel, searchableText };
+       if (typeof globalThis !== "undefined") globalThis.DepxViewerParser = { parseDepx, resolvePath, readFile, readResponseFile, validateTraceCatalog, traceDisplayName, filterTraces, filterProfiles, pageItems, initializeTraceCatalog, wireTraceLauncherControls, loadRemoteTrace, loadLocalTrace, buildVisibleModel, buildActivity, filterActivity, matchAt, moveRowSelection, dependencyPage, statusLabel, searchableText, filterVariables, variableEventPage, traceCaptureState };
        void initializeTraceCatalog({
            protocol: window.location.protocol,
            fetchCatalog: (relativePath) => fetch(relativePath),

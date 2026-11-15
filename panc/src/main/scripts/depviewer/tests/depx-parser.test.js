@@ -66,6 +66,62 @@ const fixture = () => ({
   ]
 });
 
+const traceEvent = (sequence, action = "read", variable = "alpha") => ({
+  format: "pan-global-trace", version: 1, sequence, object: "default", object_file: null,
+  template: "source", template_file: null, location: { ...location }, occurrence: null,
+  action, variable, ...(action === "read" ? { value: { type: "string", value: "hello" } } :
+    action === "skip_default" ? { conditional: true, final: false, existing: { type: "null" } } :
+      { conditional: false, final: false, old: { type: "absent" }, new: { type: "long", value: 9223372036854776000 } })
+});
+const trace = (events = []) => ({ version: 1, object_glob: "*", variable_glob: "*", selected: true, complete: true, limits: { max_events: 10000, max_bytes: 8388608 }, dropped_events: 0, events });
+const withTrace = (capture) => { const value = fixture(); value.profiles[0].global_trace = capture; return value; };
+
+test("global trace helper states, counts, literal filtering and pages", () => {
+  const { filterVariables, variableEventPage, traceCaptureState } = globalThis.DepxViewerParser;
+  const old = parseDepx(JSON.stringify(fixture())).profiles.get("default");
+  assert.equal(old.globalTrace, null);
+  assert.equal(traceCaptureState(old), "unavailable");
+  const events = [traceEvent(1), traceEvent(2, "assign"), traceEvent(3, "overwrite"), traceEvent(4, "skip_default"), traceEvent(5, "read", "b*")];
+  const profile = parseDepx(JSON.stringify(withTrace(trace(events)))).profiles.get("default");
+  assert.equal(traceCaptureState(profile), "captured");
+  assert.deepEqual(filterVariables(profile, "AL"), [{ name: "alpha", read: 1, set: 2, skip: 1 }]);
+  assert.deepEqual(filterVariables(profile, "*"), [{ name: "b*", read: 1, set: 0, skip: 0 }]);
+  assert.deepEqual(variableEventPage(profile, "alpha", 1, 2), { items: events.slice(2, 4), page: 1, pageCount: 2, start: 2 });
+  for (const [capture, expected] of [[{ ...trace(), selected: false }, "filtered"], [trace(), "empty"], [{ ...trace(), complete: false, dropped_events: 1 }, "incomplete"]]) {
+    assert.equal(traceCaptureState(parseDepx(JSON.stringify(withTrace(capture))).profiles.get("default")), expected);
+  }
+});
+
+test("rejects malformed global trace metadata, event references and typed values", () => {
+  const cases = [
+    c => { c.version = 2; }, c => { c.selected = false; }, c => { c.complete = false; },
+    c => { c.dropped_events = 1; }, c => { c.limits.max_events = -1; },
+    c => { c.events[0].sequence = Number.MAX_SAFE_INTEGER + 1; },
+    c => { c.events.push({ ...c.events[0] }); }, c => { c.events[0].object = "other"; },
+    c => { c.events[0].occurrence = 3; }, c => { c.events[0].occurrence = 20; },
+    c => { c.events[0].location.begin_line = 0; }, c => { c.events[0].action = "unknown"; },
+    c => { c.events[0].value = { type: "long", value: "1" }; },
+    c => { c.events[0].access_path = [{ type: "boolean", value: true }]; },
+    c => { c.events[0].value = { type: "list", value: [{ type: "wat" }] }; },
+  ];
+  for (const change of cases) { const capture = trace([traceEvent(1)]); change(capture); assert.throws(() => parseDepx(JSON.stringify(withTrace(capture)))); }
+  let nested = { type: "null" };
+  for (let i = 0; i < 200; i++) nested = { type: "list", value: [nested] };
+  const capture = trace([traceEvent(1)]); capture.events[0].value = nested;
+  assert.throws(() => parseDepx(JSON.stringify(withTrace(capture))), /limit|depth/i);
+});
+
+test("accepts producer long and nonfinite double snapshots and typed collection indicators", () => {
+  const snapshots = [
+    { type: "long", value: 9223372036854775807 },
+    { type: "long", value: -9223372036854775808 },
+    ...["NaN", "Infinity", "-Infinity"].map(value => ({ type: "double", value })),
+    { type: "dict", value: [{ key: { type: "string", value: "<key>" }, value: { type: "list", truncated: true, reason: "cycle", size: 1 } }] },
+  ];
+  const events = snapshots.map((value, index) => ({ ...traceEvent(index + 1), value }));
+  assert.equal(parseDepx(JSON.stringify(withTrace(trace(events)))).profiles.get("default").globalTrace.events.length, snapshots.length);
+});
+
 test("normalizes structured sources and preserves statuses, null metadata, and dependencies", () => {
   const normalized = parseDepx(JSON.stringify(fixture()));
   const profile = normalized.profiles.get("default");
@@ -200,8 +256,6 @@ test("offers JSON and gzip JSON only in the file picker and help copy", () => {
   assert.match(html, /accept="\.depx,\.gz,application\/json,application\/gzip"/);
   assert.match(html, /Choose a \.depx or \.depx\.gz file/);
   assert.doesNotMatch(html, /\.depx\.json/);
-  assert.match(html, /occurrence\.status\.startsWith\("skipped"\)/);
-  assert.match(html, /\$\{occurrence\.kind\} · \$\{statusLabel\(occurrence\.status\)\}/);
 });
 
 test("decompresses gzip JSON locally, enforces size limits, and reports invalid gzip", async () => {
@@ -388,11 +442,11 @@ test("consumes compiler-generated depx JSON and matching gzip output", async (t)
   const compressed = parseDepx(gzipText);
   assert.equal(plain.roots.length, 1);
   assert.equal(plain.profiles.size, 2);
-  assert.equal(Array.from(plain.profiles.values()).reduce((count, profile) => count + profile.sites.size, 0), 5);
-  assert.equal(Array.from(plain.profiles.values()).reduce((count, profile) => count + profile.occurrences.length, 0), 7);
-  assert.equal(Array.from(plain.profiles.values()).flatMap((profile) => profile.occurrences).filter(({ status }) => status === "executed").length, 5);
+  assert.equal(Array.from(plain.profiles.values()).reduce((count, profile) => count + profile.sites.size, 0), 8);
+  assert.equal(Array.from(plain.profiles.values()).reduce((count, profile) => count + profile.occurrences.length, 0), 10);
+  assert.equal(Array.from(plain.profiles.values()).flatMap((profile) => profile.occurrences).filter(({ status }) => status === "executed").length, 8);
   assert.equal(Array.from(plain.profiles.values()).flatMap((profile) => profile.occurrences).filter(({ status }) => status === "create").length, 2);
-  assert.equal(plain.dependencies.length, 7);
+  assert.equal(plain.dependencies.length, 8);
   assert.deepEqual(compressed.roots, plain.roots);
   assert.deepEqual(compressed.dependencies, plain.dependencies);
   for (const [name, profile] of plain.profiles) {
@@ -425,4 +479,95 @@ test("consumes compiler-generated nested profile traces", async (t) => {
   assert.equal(decompressed, plain);
   assert.ok(parseDepx(plain).profiles.has("nested/trace_context"));
   assert.ok(parseDepx(decompressed).profiles.has("nested/trace_context"));
+});
+
+test("navigates compiler-generated global trace histories and occurrences", async (t) => {
+  const input = process.env.DEPX_GLOBAL_TRACE_INTEGRATION_FILE;
+  if (!input) return t.skip("set DEPX_GLOBAL_TRACE_INTEGRATION_FILE to compiler-generated trace_context.depx");
+  const plain = fs.readFileSync(input, "utf8");
+  const gzip = fs.readFileSync(`${input}.gz`);
+  const decompressed = await readFile({ name: path.basename(`${input}.gz`), size: gzip.length, arrayBuffer: async () => gzip.buffer.slice(gzip.byteOffset, gzip.byteOffset + gzip.byteLength) });
+  assert.equal(decompressed, plain);
+  const document = parseDepx(plain);
+  assert.deepEqual([...document.profiles.keys()].sort(), ["trace_context", "trace_external"]);
+  const { filterVariables, variableEventPage, traceCaptureState } = globalThis.DepxViewerParser;
+  const root = document.profiles.get("trace_context");
+  const external = document.profiles.get("trace_external");
+  for (const [profile, length] of [[root, 17], [external, 3]]) {
+    assert.equal(traceCaptureState(profile), "captured");
+    assert.equal(profile.globalTrace.variable_glob, "*");
+    assert.deepEqual(profile.globalTrace.events.map(event => event.sequence), Array.from({ length }, (_, index) => index + 1));
+  }
+  assert.deepEqual(filterVariables(root, "root"), [{ name: "ROOT_GLOBAL", read: 9, set: 1, skip: 0 }]);
+  assert.deepEqual(filterVariables(external, "root"), [{ name: "ROOT_GLOBAL", read: 1, set: 1, skip: 0 }]);
+  const rootHistory = variableEventPage(root, "ROOT_GLOBAL", 0, 20).items;
+  const externalHistory = variableEventPage(external, "ROOT_GLOBAL", 0, 20).items;
+  assert.deepEqual(rootHistory.map(event => event.sequence), [1, 4, 5, 6, 9, 11, 13, 15, 16, 17]);
+  assert.deepEqual(externalHistory.map(event => event.sequence), [1, 2]);
+  assert.deepEqual(rootHistory[0].new, { type: "string", value: "context" });
+  assert.deepEqual(externalHistory[0].new, { type: "string", value: "external" });
+  assert.deepEqual(externalHistory[1].value, { type: "string", value: "external" });
+
+  const repeated = rootHistory.filter(event => event.template === "trace_global_repeat");
+  assert.deepEqual(repeated.map(event => event.occurrence), [4, 5]);
+  for (const event of repeated) {
+    const occurrence = root.occurrences[event.occurrence];
+    assert.equal(occurrence.site.target, "trace_global_repeat");
+    assert.equal(occurrence.site.caller, "trace_context");
+    assert.deepEqual(event.value, { type: "string", value: "context" });
+  }
+  assert.notEqual(root.occurrences[4].siteIndex, root.occurrences[5].siteIndex);
+  assert.equal(external.occurrences[externalHistory[1].occurrence].site.target, "trace_global_repeat");
+  assert.equal(external.occurrences[externalHistory[1].occurrence].site.caller, "trace_external");
+
+  const functionRead = rootHistory.find(event => event.template === "trace_functions");
+  assert.equal(functionRead.sequence, 13);
+  assert.equal(functionRead.occurrence, null, "function source is not its caller's declaration include occurrence");
+  assert.equal(root.occurrences[0].site.target, "trace_functions");
+  for (const [parent, child] of [[1, 2], [6, 7]]) {
+    assert.equal(root.occurrences[parent].site.caller, "trace_functions");
+    assert.equal(root.occurrences[parent].site.target, "trace_structure");
+    assert.equal(root.occurrences[child].parent, parent);
+    assert.equal(root.occurrences[child].site.target, "trace_structure_leaf");
+    const visible = buildVisibleModel(root.occurrences, new Set([child]), new Set(), true, 0, 20);
+    assert.deepEqual(visible.visible.map(row => row.index), [parent, child]);
+    const childEvent = rootHistory.find(event => event.occurrence === child);
+    assert.equal(childEvent.template, "trace_structure_leaf");
+    assert.deepEqual(childEvent.value, { type: "string", value: "context" });
+  }
+
+  const { buildActivity, filterActivity } = globalThis.DepxViewerParser;
+  const expectedRootActivity = [
+    "assign:ROOT_GLOBAL", "assign:STRUCTURE_TARGET", "executed:trace_functions",
+    "read:STRUCTURE_TARGET", "create:trace_structure", "read:ROOT_GLOBAL",
+    "executed:trace_structure_leaf", "read:ROOT_GLOBAL", "read:ROOT_GLOBAL",
+    "assign:TARGET", "read:TARGET", "executed:trace_leaf",
+    "executed:trace_global_repeat", "read:ROOT_GLOBAL", "assign:REPEATED",
+    "executed:trace_global_repeat", "read:ROOT_GLOBAL", "overwrite:REPEATED",
+    "read:ROOT_GLOBAL", "read:STRUCTURE_TARGET", "create:trace_structure",
+    "read:ROOT_GLOBAL", "executed:trace_structure_leaf", "read:ROOT_GLOBAL", "read:ROOT_GLOBAL"
+  ];
+  const describe = row => row.kind === "variable" ? `${row.event.action}:${row.event.variable}` : `${row.occurrence.status}:${row.occurrence.site.target}`;
+  for (const parsed of [document, parseDepx(decompressed)]) {
+    const rootProfile = parsed.profiles.get("trace_context");
+    const externalProfile = parsed.profiles.get("trace_external");
+    const activity = buildActivity(rootProfile);
+    assert.equal(rootProfile.executionOrderVersion, 1);
+    assert.deepEqual(activity.map(row => row.executionOrder), Array.from({ length: 25 }, (_, index) => index + 1));
+    assert.deepEqual(activity.map(describe), expectedRootActivity);
+    assert.deepEqual(filterActivity(activity, "TARGET").map(row => row.executionOrder), [2, 4, 10, 11, 20]);
+    assert.deepEqual(filterActivity(activity, "trace_structure_leaf").map(row => row.executionOrder), [7, 23]);
+    assert.deepEqual(filterActivity(activity, "context").filter(row => row.kind === "variable").map(row => row.executionOrder), [1, 6, 8, 9, 14, 15, 17, 18, 19, 22, 24, 25]);
+    assert.deepEqual([activity[7].event.occurrence, activity[8].event.occurrence], [2, 1], "returns to the first create after its child");
+    assert.deepEqual([activity[23].event.occurrence, activity[24].event.occurrence], [7, 6], "returns to the second create after its child");
+    assert.equal(activity[18].event.occurrence, null, "create argument is evaluated in the caller before entry");
+    assert.equal(activity[19].event.occurrence, null, "create target is evaluated in the caller before entry");
+    assert.equal(activity[10].event.occurrence, null, "include target is evaluated in the caller before entry");
+
+    assert.equal(externalProfile.executionOrderVersion, 1);
+    const externalActivity = buildActivity(externalProfile);
+    assert.deepEqual(externalActivity.map(row => row.executionOrder), [1, 2, 3, 4, 5]);
+    assert.deepEqual(externalActivity.map(describe), ["assign:ROOT_GLOBAL", "executed:trace_leaf", "executed:trace_global_repeat", "read:ROOT_GLOBAL", "assign:REPEATED"]);
+    assert.deepEqual(filterActivity(externalActivity, "external").filter(row => row.kind === "variable").map(row => row.executionOrder), [1, 4, 5]);
+  }
 });

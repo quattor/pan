@@ -142,8 +142,10 @@ through the ``--java-opts`` option.
 Extended dependency traces (depx)
 =================================
 
-Select ``depx`` to write a ``.depx`` file containing the runtime include
-trace and the complete file dependency set. For example::
+Select ``depx`` to write a ``.depx`` file containing runtime include/create
+activity and the complete file dependency set. With global-variable tracing
+enabled, it also contains selected variable operations and typed values (see
+:ref:`global_variable_tracing_contract`). For example::
 
     panc --formats pan,depx profiles/example.pan
 
@@ -186,7 +188,7 @@ include directories, a ``profiles`` array sorted by name, and a separate
     {
       "format": "depx", "version": 1, "roots": ["/templates"],
       "profiles": [{
-        "name": "example",
+        "name": "example", "execution_order_version": 1,
         "sites": [{
           "caller": {"name": "example", "source": {
             "name": "example", "type": "PAN",
@@ -197,7 +199,8 @@ include directories, a ``profiles`` array sorted by name, and a separate
           "location": {"begin_line": 2, "begin_column": 1,
                        "end_line": 2, "end_column": 17}
         }],
-        "occurrences": [{"site": 0, "parent": null, "status": "executed"}]
+        "occurrences": [{"site": 0, "parent": null, "status": "executed",
+                         "execution_order": 1}]
       }],
       "dependencies": [
         {"name": "common", "type": "PAN", "location": {"root": 0, "path": ""}},
@@ -213,6 +216,14 @@ order and nesting without deeply nested JSON. Status is ``executed``,
 have no children. Caller, target, source, or statement location can be ``null``
 when the corresponding metadata is absent.
 
+Each profile has ``execution_order_version: 1``. Occurrences and captured
+global-variable events carry a positive ``execution_order`` from one shared
+profile-local counter. This orders include/create entries and variable actions,
+including reads used to compute include names or create arguments before the
+corresponding entry. Occurrence indexes and variable-event ``sequence`` numbers
+retain their separate meanings; neither can establish this interleaving alone.
+There are no include-exit or timing records, and no ordering across profiles.
+
 A source has separate ``name``, ``type``, and ``location`` fields. The location
 is still a load directory, not an inferred source filename. In-root locations
 use ``{"root": INDEX, "path": RELATIVE}``, where ``RELATIVE`` is a literal
@@ -226,7 +237,17 @@ include files that do not correspond to an include occurrence.
 Quick text inspection
 ---------------------
 
-Use the dependency-free ``depx2text.py`` converter to inspect a trace as text.
+Use the dependency-free ``depx2text.py`` converter to inspect include/create
+entries, captured global-variable events and file dependencies as text. Its
+Activity section merges occurrence entries and variable events in shared
+per-profile execution order, like depviewer. Variable records retain typed
+values, read access paths and exact occurrence context. Use depviewer for
+interactive search and navigation.
+
+The converter renders captured values, which may contain secrets. Treat its
+output as sensitively as the original DEPX file. Capture filters and limits
+still apply: a text conversion cannot recover uncaptured or dropped events.
+
 It requires Python 3.7 or newer and uses only the Python standard library. From
 a checkout it is ``panc/src/main/scripts/depx2text.py``; compiler bundles install
 it as ``bin/depx2text.py``. For example::
@@ -239,22 +260,17 @@ The optional input defaults to standard input; ``-`` also selects standard
 input. Output defaults to standard output; ``-o PATH`` or ``--output PATH``
 selects a file, and ``-o -`` selects standard output. Input and output filenames
 ending in ``.gz`` are decompressed and compressed respectively. Standard input
-and output are uncompressed. The converter validates the JSON before opening an
-output file and reports invalid input without a traceback.
+and output are uncompressed. The converter validates the current DEPX schema,
+include/dependency fields, shared execution ordering and variable-trace metadata
+before opening an output file, and reports invalid input without a traceback.
+Legacy DEPX without shared execution ordering is not supported.
 
-The resulting UTF-8 text uses LF line endings and starts with ``depx 2``.
+The resulting UTF-8 text uses LF line endings and starts with ``depx 3``.
 Profile and dependency ordering follows the input; site and occurrence indexes
-are local to each profile and assigned in encounter order. For example::
-
-    depx 2
-    root 0 "/templates"
-    profile "example"
-      site 0 caller="example" target="common" caller-path="example PAN //" target-path="common PAN //" location=2:1-2:17
-      occurrences
-        include 0 site=0 caller="example" target="common" location=2:1-2:17 status=executed
-    dependencies
-      file "common PAN //"
-      file "example PAN //"
+are local to each profile and assigned in encounter order. Activity records
+are sorted by their shared execution order, not grouped by occurrence or
+variable. Returning from an include to its parent therefore preserves the
+chronological position of subsequent variable events.
 
 The ordered ``root`` table records the absolute include directories. With one
 directory, ``//`` denotes that root; with several, ``//0//``, ``//1//`` and so
@@ -271,12 +287,22 @@ uses ``NAME (TYPE)``; absent metadata is the bare token ``null``.
 
 Each ``site`` record contains caller and target names, source descriptors and
 statement location in ``beginLine:beginColumn-endLine:endColumn`` form.
-Descriptors occur in site metadata rather than on every occurrence line. After
-``occurrences``, each record begins with ``include`` or ``create``, its
-occurrence index and ``site=<index>``. Caller, target, location and status follow.
-Root occurrences have four leading spaces; each enclosing occurrence adds two
-spaces. Status is ``executed``, ``skipped-unique``, ``skipped-declaration`` or
-``create``. Indentation expresses occurrence nesting, not a deduplicated graph.
+Descriptors occur in site metadata rather than on every occurrence line.
+The ``activity`` section identifies include/create records by execution order,
+occurrence index, parent and site. Caller, target, location and status follow.
+Status is ``executed``, ``skipped-unique``, ``skipped-declaration`` or ``create``.
+Variable records include their event sequence, action, variable name, source
+location and occurrence context. Typed snapshots distinguish strings, numbers,
+booleans and nested collections; assignment and overwrite records retain the
+available old and new values, while read records retain their access paths.
+Snapshots and access paths use compact typed JSON; non-ASCII characters inside
+them use JSON escapes. Collection or string truncation metadata is retained.
+
+Per-profile capture metadata reports selection, completeness, limits and dropped
+events. A missing ``global_trace`` section is reported as not captured, not as
+an absence of variable activity. Even a complete capture contains only the
+events matching its filters. Incomplete capture leaves gaps in Activity;
+occurrence entries remain available independently of variable capture limits.
 
 The ``dependencies`` section follows all profiles, with two-space-indented
 ``file`` records. Names and paths are double-quoted strings. Backslash, double
@@ -311,7 +337,7 @@ The case-sensitive filter updates as you type and implicitly surrounds your text
 with ``*``: entering ``web`` matches names containing ``web``. Explicit ``*``
 matches any number of characters and ``?`` matches one character, including path
 separators. An empty filter matches all names. This filter is separate from
-searching occurrences inside the displayed profile; typing does not replace it.
+searching activity inside the displayed profile; typing does not replace it.
 
 From a checkout, the launcher is
 ``panc/src/main/scripts/depviewer/depviewer``; compiler bundles install it as
@@ -332,11 +358,35 @@ and select a local file using the picker. This standalone mode needs no server,
 installation, or network connection. The viewer accepts JSON schema version 1
 only.
 
-Select a profile, expand occurrences, or search for a template, source location,
-or status to follow an inclusion chain. Repeated includes and skipped unique
-or declaration includes remain separate occurrences. Details show source
-descriptors with resolved load directories; the dependency inventory is separate
-from the occurrence tree. The trace describes evaluation, not timing.
+Select a profile to browse its chronological **Activity** list. Include/create
+entries and captured global-variable assignments, overwrites, reads, and skipped
+defaults share execution order. Without variable tracing, only include/create
+activity is shown. Repeated includes and skipped unique or declaration includes
+retain their distinct occurrence identities. Context breadcrumbs identify each
+action's inclusion chain without grouping or rearranging the chronological list.
+
+One activity search matches include templates, source locations, statuses,
+variable names, and captured values, including nested dictionary keys and list
+values. It is a case-insensitive literal substring filter, distinct from the
+Profile selector's glob filter. Results stay in execution order; context does
+not insert nonmatching ancestor rows. Values omitted by tracing filters or
+capture limits cannot be searched.
+
+Select an activity row for source details and, for variable events, typed values
+and indexed access paths. Execution context remains separate from an operation's
+definition source, including functions defined in another template. Occurrence
+navigation targets the exact include/create entry; profile-root events are
+identified separately. Source paths remain text rather than external links.
+The dependency inventory is separate from activity. The list describes entry
+and action order, not durations or a full call-stack timeline.
+
+Counts describe retained activity only. Capture filters and incomplete-capture
+warnings are shown separately from individual value truncation. Variable capture
+limits do not remove include entries; an incomplete capture therefore leaves
+gaps in the variable activity, not a complete execution history. See
+:ref:`global_variable_tracing_contract` for enablement, capture limits, and
+the absence of DEPX results on failed builds. Variable values may contain secrets;
+treat traced DEPX files as sensitive data.
 
 Gzip loading requires browser support for ``DecompressionStream``. If unavailable,
 decompress the file locally and open the resulting ``.depx`` file. The viewer

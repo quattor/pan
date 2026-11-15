@@ -43,6 +43,7 @@ import java.util.TreeSet;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 
+import com.google.gson.JsonObject;
 import org.quattor.pan.Compiler;
 import org.quattor.pan.CompilerLogging.LoggingType;
 import org.quattor.pan.CompilerOptions;
@@ -113,6 +114,9 @@ public class BuildContext implements Context {
 	private Template currentTemplate;
 
 	private final Template objectTemplate;
+
+    private final GlobalVariableTrace globalVariableTrace;
+    private final GlobalVariableTraceCapture.Builder globalVariableTraceCapture;
 
 	private List<String> relativeLoadpaths;
 
@@ -248,6 +252,13 @@ public class BuildContext implements Context {
 		assert (objectTemplate != null);
 		assert (objectTemplate.type == TemplateType.OBJECT);
 		this.objectTemplate = objectTemplate;
+        boolean selected = compiler != null && compiler.options.isGlobalVariableTraceEnabled(objectTemplate.name);
+        boolean capture = compiler != null && compiler.options.isGlobalVariableTraceCaptureEnabled();
+        globalVariableTraceCapture = capture ? new GlobalVariableTraceCapture.Builder(
+                compiler.options.getGlobalVariableTraceObjectGlob(), compiler.options.getGlobalVariableTraceVariableGlob(),
+                selected, GlobalVariableTraceCapture.MAX_EVENTS, GlobalVariableTraceCapture.MAX_BYTES) : null;
+        globalVariableTrace = capture && selected ? new GlobalVariableTrace(objectTemplate,
+                compiler.options.getGlobalVariableTracePattern(), globalVariableTraceCapture) : null;
 		dependencies.put(objectTemplate.name, objectTemplate);
 		objectDependencies.add(objectTemplate.name);
 
@@ -736,6 +747,63 @@ public class BuildContext implements Context {
 		}
 		return variable;
 	}
+
+    @Override
+    public boolean isGlobalVariableTraceSelected(String name) {
+        return globalVariableTrace != null && globalVariableTrace.matchesVariable(name);
+    }
+
+    /** Returns the current immutable capture, including metadata for filtered profiles. */
+    @Override
+    public GlobalVariableTraceCapture getGlobalVariableTraceCapture() {
+        return globalVariableTraceCapture == null ? null : globalVariableTraceCapture.snapshot();
+    }
+
+    @Override
+    public boolean isGlobalVariableTracePayloadRequired(String name) {
+        return isGlobalVariableTraceSelected(name) && globalVariableTrace.needsPayload();
+    }
+
+    private int activeTraceOccurrence() { return includeTrace == null ? -1 : includeTrace.getParent(); }
+
+    private long nextGlobalTraceOrder() {
+        return globalVariableTraceCapture == null ? 0 : includeTrace.nextExecutionOrder();
+    }
+
+    @Override
+    public JsonObject snapshotGlobalVariableTraceValue(Element value) {
+        return globalVariableTrace == null ? null : TraceValueWriter.snapshot(value);
+    }
+
+    @Override
+    public void traceGlobalVariableAssignment(String name, SourceRange range, JsonObject oldValue,
+            Element newValue, boolean conditional, boolean finalFlag) {
+        if (!isGlobalVariableTraceSelected(name)) return;
+        long executionOrder = nextGlobalTraceOrder();
+        if (!globalVariableTrace.needsPayload()) { globalVariableTrace.drop(); return; }
+        String oldType = oldValue.get("type").getAsString();
+        String action = "absent".equals(oldType) || "undef".equals(oldType) ? "assign" : "overwrite";
+        globalVariableTrace.write(currentTemplate, range, name, action, conditional, finalFlag,
+                oldValue, TraceValueWriter.snapshot(newValue), activeTraceOccurrence(), executionOrder);
+    }
+
+    @Override
+    public void traceGlobalVariableSkip(String name, SourceRange range, Element existing, boolean finalFlag) {
+        if (!isGlobalVariableTraceSelected(name)) return;
+        long executionOrder = nextGlobalTraceOrder();
+        if (!globalVariableTrace.needsPayload()) { globalVariableTrace.drop(); return; }
+        globalVariableTrace.write(currentTemplate, range, name, "skip_default", true, finalFlag,
+                TraceValueWriter.snapshot(existing), null, activeTraceOccurrence(), executionOrder);
+    }
+
+    @Override
+    public void traceGlobalVariableRead(String name, SourceRange range, Term[] terms, Element value) {
+        if (!isGlobalVariableTraceSelected(name)) return;
+        long executionOrder = nextGlobalTraceOrder();
+        if (!globalVariableTrace.needsPayload()) { globalVariableTrace.drop(); return; }
+        globalVariableTrace.read(currentTemplate, range, name, terms, TraceValueWriter.snapshot(value),
+                activeTraceOccurrence(), executionOrder);
+    }
 
 	public void pushTemplate(Template template, SourceRange sourceRange,
 			Level logLevel, String logMessage) {

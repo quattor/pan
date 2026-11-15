@@ -162,9 +162,11 @@ attribute corresponds to the name of the field in the pan template.
 Dependency output is separate from the generated configuration. The default
 ``dep`` format lists dependency files; the optional ``depx`` format (or
 gzip-compressed ``depx.gz``) also records runtime include order, callers and
-repeated unique-template suppression. These formats provide structured JSON
-traces for the dependency viewer. See
-:ref:`depx-output` for selection and trace interpretation.
+repeated unique-template suppression. DEPX provides structured JSON activity
+for the dependency viewer; with global-variable trace globs enabled, it also
+records selected variable operations and typed values in shared execution order.
+See :ref:`depx-output` for format selection and trace interpretation, and
+:ref:`global_variable_tracing_contract` for capture selection and limits.
 
 The pan compiler can generate output in three additional formats: json,
 text, and dot. The following shows the output for the json format that

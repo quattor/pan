@@ -211,6 +211,8 @@ class LineChecks:
                         re.search(r'[^\w\s)=]\s*$', chars_before) and re.search(r'^\s*\d+\s*[^\w\s]', chars_after)
                     ) or (
                         re.search(r'=\s*$', chars_before) and re.search(r'^\s*\d+', chars_after)
+                    ) or (
+                        re.search(r'^\s*$', chars_before) and re.search(r'^\d+(\.\d+)?[,;]$', chars_after)
                     )
             ):
                 # -\d not preceded or followed by eg variable name
@@ -221,6 +223,9 @@ class LineChecks:
                 #                   = handled in second or
                 # second or:
                 #   no space directly after assignment
+                #
+                # third or:
+                #   constant value alone on a line (standalone or in a list/dict)
                 if re.search(r'^\s', chars_after):
                     valid = False
                     message_text = 'Unwanted space after minus sign (not operator)'

@@ -205,6 +205,7 @@ class TestPanlint(unittest.TestCase):
             'list_negatives': 'variable LARRY = list(-6, 5, -12);',
             'negative_first': 'variable NEVER = -2 * 3;',
             'negative_after': 'variable NAMED = 2 * -3;',
+            'negative_solo': '    -1.23;',
         }
 
         bad = {
